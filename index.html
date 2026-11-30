@@ -10,7 +10,7 @@
   canvas { display: block; }
   #hud { position: fixed; left: 0; right: 0; top: 0; padding: 18px 22px; display: flex;
     justify-content: space-between; align-items: flex-start; pointer-events: none;
-    text-shadow: 0 1px 4px #000; font-size: 18px; }
+    text-shadow: 0 1px 4px #000; font-size: clamp(18px, 2vw, 28px); }
   #hpbar { width: 200px; height: 6px; background: rgba(255,255,255,.15); margin-top: 8px; }
   #hpfill { height: 100%; width: 100%; background: #c8553d; transition: width .2s; }
   #right { text-align: right; line-height: 1.6; }
@@ -52,7 +52,8 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
 const MAG = 12, ARENA = 58, PLAYER_R = 0.4, EYE = 1.6;
-const HELP = `<p>WASD или стрелки — движение · Shift — бег</p>
+const HELP = `<p>Геймпад: левый стик — ходить, правый — смотреть, RT — стрелять, X — перезарядка, Menu — пауза</p>
+<p>WASD или стрелки — движение · Shift — бег</p>
 <p>Мышь — осмотреться · ЛКМ (зажать) — стрелять</p>
 <p>R — перезарядка · Esc — пауза</p>
 <p class="small">Белые аптечки с красным крестом восстанавливают здоровье. Уничтожьте всех врагов, чтобы начать следующую волну.</p>`;
@@ -201,7 +202,7 @@ function startWave() {
 // ---------- Игрок, оружие, эффекты ----------
 const player = { x: 0, z: 0, yaw: 0, pitch: 0 };
 const state = { hp: 100, ammo: MAG, score: 0, kills: 0, wave: 0, nextWave: 2,
-  reload: 0, cool: 0, hitT: 0, respawnT: 0, running: false, dead: false };
+  reload: 0, cool: 0, hitT: 0, respawnT: 0, paused: true, started: false, dead: false };
 const keys = {};
 let mouseDown = false, gunKick = 0, walkT = 0;
 
@@ -261,7 +262,7 @@ function die() {
 }
 
 function reload() {
-  if (!state.running || state.dead) return;
+  if (state.paused || state.dead) return;
   if (state.ammo === MAG || state.reload > 0) return;
   state.reload = 1.1;
 }
@@ -314,6 +315,8 @@ function update(dt) {
   // Движение
   let f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
   let s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  f = clamp(f + padMove.y, -1, 1);
+  s = clamp(s + padMove.x, -1, 1);
   const len = Math.hypot(f, s);
   const moving = len > 0;
   if (moving) {
@@ -389,7 +392,7 @@ function update(dt) {
 
   // Обновляем мировые матрицы до стрельбы, затем стреляем
   scene.updateMatrixWorld();
-  if (mouseDown) shoot();
+  if (mouseDown || padFire) shoot();
 
   // HUD
   document.getElementById('hpfill').style.width = state.hp + '%';
@@ -408,24 +411,19 @@ function showOverlay(title, html, btn) {
 }
 
 const overlay = document.getElementById('overlay');
-overlay.addEventListener('click', () => {
-  if (state.dead) resetGame();
-  renderer.domElement.requestPointerLock();
-});
+overlay.addEventListener('click', startOrResume);
 
 document.addEventListener('pointerlockchange', () => {
   const locked = document.pointerLockElement === renderer.domElement;
-  state.running = locked;
-  if (locked) overlay.style.display = 'none';
-  else if (!state.dead) showOverlay('Пауза', HELP, 'Продолжить');
+  if (!locked && state.started && !state.dead) pauseGame();
 });
 
 document.addEventListener('mousemove', e => {
-  if (!state.running) return;
+  if (state.paused) return;
   player.yaw -= e.movementX * 0.002;
   player.pitch = clamp(player.pitch - e.movementY * 0.002, -1.45, 1.45);
 });
-document.addEventListener('mousedown', e => { if (e.button === 0 && state.running) mouseDown = true; });
+document.addEventListener('mousedown', e => { if (e.button === 0 && !state.paused) mouseDown = true; });
 document.addEventListener('mouseup', e => { if (e.button === 0) mouseDown = false; });
 document.addEventListener('keydown', e => {
   keys[e.code] = true;
@@ -442,13 +440,53 @@ addEventListener('resize', () => {
 // ---------- Запуск ----------
 buildMap();
 resetGame();
-showOverlay('Руины', `<p>Заброшенный город после заката. Враги стягиваются на звук выстрелов.</p>${HELP}`, 'Начать');
+showOverlay('Руины', `<p>Заброшенный город после заката. Враги стягиваются на звук выстрелов.</p>${HELP}`, 'Начать (A или клик)');
+
+// ---------- Старт, пауза и геймпад (Xbox) ----------
+function startOrResume() {
+  if (state.dead) resetGame();
+  state.started = true;
+  state.paused = false;
+  overlay.style.display = 'none';
+  try { renderer.domElement.requestPointerLock(); } catch (err) {}
+}
+
+function pauseGame() {
+  if (state.paused || state.dead) return;
+  state.paused = true;
+  showOverlay('Пауза', HELP, 'Продолжить');
+  if (document.pointerLockElement) document.exitPointerLock();
+}
+
+let padPrev = [], padFire = false, padMove = { x: 0, y: 0 };
+const deadzone = v => (Math.abs(v) < 0.15 ? 0 : v);
+
+function pollGamepad(dt) {
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  const pad = Array.from(pads).find(p => p && p.connected);
+  if (!pad) { padFire = false; padMove = { x: 0, y: 0 }; return; }
+  const pressed = i => !!(pad.buttons[i] && pad.buttons[i].pressed && !padPrev[i]);
+  padMove = { x: deadzone(pad.axes[0]), y: -deadzone(pad.axes[1]) };
+  if (!state.paused && !state.dead) {
+    player.yaw -= deadzone(pad.axes[2]) * dt * 2.6;
+    player.pitch = clamp(player.pitch - deadzone(pad.axes[3]) * dt * 2.0, -1.45, 1.45);
+  }
+  padFire = !!(pad.buttons[7] && pad.buttons[7].value > 0.3);
+  if (state.paused || state.dead || !state.started) {
+    if (pressed(0)) startOrResume();
+  } else {
+    if (pressed(9)) pauseGame();
+    if (pressed(2)) reload();
+  }
+  padPrev = pad.buttons.map(b => b.pressed);
+}
 
 const clock = new THREE.Clock();
 function loop() {
   requestAnimationFrame(loop);
   const dt = Math.min(clock.getDelta(), 0.05);
-  if (state.running && !state.dead) update(dt);
+  pollGamepad(dt);
+  if (!state.paused && !state.dead && state.started) update(dt);
   renderer.render(scene, camera);
 }
 loop();
