@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Руины — 3D-бродилка</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1c181b; color: #eee6d8;
+    font-family: "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif; user-select: none; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 0; right: 0; top: 0; padding: 18px 22px; display: flex;
+    justify-content: space-between; align-items: flex-start; pointer-events: none;
+    text-shadow: 0 1px 4px #000; font-size: 18px; }
+  #hpbar { width: 200px; height: 6px; background: rgba(255,255,255,.15); margin-top: 8px; }
+  #hpfill { height: 100%; width: 100%; background: #c8553d; transition: width .2s; }
+  #right { text-align: right; line-height: 1.6; }
+  #cross { position: fixed; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; pointer-events: none; }
+  #cross::before, #cross::after { content: ""; position: absolute; background: rgba(255,245,225,.85); }
+  #cross::before { left: 6px; top: 0; width: 2px; height: 14px; }
+  #cross::after { top: 6px; left: 0; height: 2px; width: 14px; }
+  #hit { position: fixed; inset: 0; pointer-events: none; opacity: 0; transition: opacity .15s;
+    background: radial-gradient(ellipse at center, transparent 45%, rgba(170,20,20,.8) 100%); }
+  #banner { position: fixed; top: 22%; left: 0; right: 0; text-align: center; font-size: 40px;
+    letter-spacing: .04em; pointer-events: none; opacity: 0; transition: opacity .4s; text-shadow: 0 2px 8px #000; }
+  #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; background: rgba(18,14,16,.8); cursor: pointer;
+    padding: 20px; box-sizing: border-box; }
+  #overlay h1 { font-weight: 400; font-size: clamp(34px, 7vw, 60px); margin: 0 0 14px; }
+  #overlay p { margin: 6px 0; max-width: 480px; line-height: 1.55; opacity: .85; }
+  #overlay .small { font-size: 15px; opacity: .6; }
+  #overlay .btn { margin-top: 26px; padding: 12px 30px; border: 1px solid #eee6d8; font: inherit;
+    font-size: 18px; color: #eee6d8; background: transparent; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div>
+    Здоровье
+    <div id="hpbar"><div id="hpfill"></div></div>
+  </div>
+  <div id="right">
+    <div id="score">Счёт: 0</div>
+    <div id="wave">Волна: 0</div>
+    <div id="ammo">Патроны: 12 / 12</div>
+  </div>
+</div>
+<div id="cross"></div>
+<div id="hit"></div>
+<div id="banner"></div>
+<div id="overlay"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const MAG = 12, ARENA = 58, PLAYER_R = 0.4, EYE = 1.6;
+const HELP = `<p>WASD или стрелки — движение · Shift — бег</p>
+<p>Мышь — осмотреться · ЛКМ (зажать) — стрелять</p>
+<p>R — перезарядка · Esc — пауза</p>
+<p class="small">Белые аптечки с красным крестом восстанавливают здоровье. Уничтожьте всех врагов, чтобы начать следующую волну.</p>`;
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- Рендер и сцена ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BG = 0x2a2226;
+scene.background = new THREE.Color(BG);
+scene.fog = new THREE.Fog(BG, 14, 70);
+
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.1, 150);
+camera.rotation.order = 'YXZ';
+scene.add(camera);
+
+scene.add(new THREE.HemisphereLight(0xffcf9a, 0x2b2430, 0.9));
+const sun = new THREE.DirectionalLight(0xffd9a0, 0.9);
+sun.position.set(20, 30, 10);
+scene.add(sun);
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(ARENA * 2, ARENA * 2),
+  new THREE.MeshLambertMaterial({ color: 0x4d463f }));
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+const grid = new THREE.GridHelper(ARENA * 2, 29, 0x7a6d5f, 0x3d3630);
+grid.position.y = 0.01;
+scene.add(grid);
+
+// ---------- Препятствия ----------
+const solids = [];     // меши, в которые попадают выстрелы
+const obstacles = [];  // круги для коллизий {x, z, r}
+const concrete = [0x6e675e, 0x5b5650, 0x7d7265, 0x4f4d54, 0x8a4f33];
+
+function addBlock(x, z, w, h, d) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshLambertMaterial({ color: concrete[Math.floor(Math.random() * concrete.length)] }));
+  m.position.set(x, h / 2, z);
+  scene.add(m);
+  solids.push(m);
+  obstacles.push({ x, z, r: Math.hypot(w, d) / 2 });
+}
+
+function nearObstacle(x, z, margin) {
+  return obstacles.some(o => Math.hypot(x - o.x, z - o.z) < o.r + margin);
+}
+
+function buildMap() {
+  // Стены по периметру
+  const wallMat = new THREE.MeshLambertMaterial({ color: 0x3b3536 });
+  for (const [x, z, w, d] of [[0, -ARENA, ARENA * 2, 2], [0, ARENA, ARENA * 2, 2],
+                               [-ARENA, 0, 2, ARENA * 2], [ARENA, 0, 2, ARENA * 2]]) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, 7, d), wallMat);
+    m.position.set(x, 3.5, z);
+    scene.add(m);
+    solids.push(m);
+  }
+  // Колонны и завалы
+  for (let i = 0; i < 46; i++) {
+    let x, z, t = 0;
+    do { x = rand(-50, 50); z = rand(-50, 50); t++; } while (Math.hypot(x, z) < 9 && t < 30);
+    if (Math.random() < 0.5) addBlock(x, z, rand(1, 1.8), rand(3, 6), rand(1, 1.8));
+    else addBlock(x, z, rand(2, 4), rand(1.2, 2.4), rand(2, 4));
+  }
+}
+
+function resolve(p, r) {
+  p.x = clamp(p.x, -ARENA + r, ARENA - r);
+  p.z = clamp(p.z, -ARENA + r, ARENA - r);
+  for (const o of obstacles) {
+    const dx = p.x - o.x, dz = p.z - o.z;
+    const d = Math.hypot(dx, dz), min = o.r + r;
+    if (d < min) {
+      if (d < 1e-6) p.x = o.x + min;
+      else { p.x = o.x + dx / d * min; p.z = o.z + dz / d * min; }
+    }
+  }
+}
+
+// ---------- Аптечки ----------
+const pickups = [];
+const medMat = new THREE.MeshLambertMaterial({ color: 0xf2efe6, emissive: 0x2a1a1a });
+const crossMat = new THREE.MeshBasicMaterial({ color: 0xc83232 });
+
+function spawnPickup() {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), medMat));
+  const c1 = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.08, 0.02), crossMat); c1.position.z = 0.26;
+  const c2 = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.34, 0.02), crossMat); c2.position.z = 0.26;
+  g.add(c1, c2);
+  let x, z, t = 0;
+  do { x = rand(-50, 50); z = rand(-50, 50); t++; } while (nearObstacle(x, z, 1.5) && t < 40);
+  g.position.set(x, 0.9, z);
+  scene.add(g);
+  pickups.push({ group: g, x, z });
+}
+
+// ---------- Враги ----------
+const enemies = [];
+const enemyBody = new THREE.MeshLambertMaterial({ color: 0x6e2c2c });
+const enemyHead = new THREE.MeshLambertMaterial({ color: 0x4a1f1f });
+const eyeMat = new THREE.MeshBasicMaterial({ color: 0xffb040 });
+
+function spawnEnemy(hp, speed) {
+  const a = rand(0, Math.PI * 2), dist = rand(22, 40);
+  const x = clamp(player.x + Math.cos(a) * dist, -ARENA + 2, ARENA - 2);
+  const z = clamp(player.z + Math.sin(a) * dist, -ARENA + 2, ARENA - 2);
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.2, 0.5), enemyBody); body.position.y = 0.6;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), enemyHead); head.position.y = 1.45;
+  const eyes = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.08, 0.05), eyeMat);
+  eyes.position.set(0, 1.47, 0.26);
+  const parts = [body, head, eyes];
+  const e = { group, parts, x, z, hp, speed, attackCd: 0.5, wa: 0, wt: 0 };
+  parts.forEach(p => { p.userData.enemy = e; group.add(p); });
+  scene.add(group);
+  enemies.push(e);
+}
+
+function killEnemy(en) {
+  const i = enemies.indexOf(en);
+  if (i < 0) return;
+  enemies.splice(i, 1);
+  scene.remove(en.group);
+  burst(new THREE.Vector3(en.x, 1, en.z), 0x8a2a2a, 14);
+  state.kills++;
+  state.score += 100;
+  if (enemies.length === 0) state.nextWave = 3;
+}
+
+function startWave() {
+  state.wave++;
+  const count = Math.min(2 + state.wave * 2, 14);
+  const hp = 2 + Math.floor((state.wave - 1) / 3);
+  const speed = Math.min(1.9 + state.wave * 0.15, 3.6);
+  for (let i = 0; i < count; i++) spawnEnemy(hp, speed * rand(0.9, 1.1));
+  say(`Волна ${state.wave}`);
+}
+
+// ---------- Игрок, оружие, эффекты ----------
+const player = { x: 0, z: 0, yaw: 0, pitch: 0 };
+const state = { hp: 100, ammo: MAG, score: 0, kills: 0, wave: 0, nextWave: 2,
+  reload: 0, cool: 0, hitT: 0, respawnT: 0, running: false, dead: false };
+const keys = {};
+let mouseDown = false, gunKick = 0, walkT = 0;
+
+const gun = new THREE.Group();
+const gunMat = new THREE.MeshLambertMaterial({ color: 0x2b2b30 });
+const gunBody = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.42), gunMat);
+const gunBarrel = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.07, 0.22), gunMat); gunBarrel.position.z = -0.3;
+const gunGrip = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.2, 0.1), gunMat); gunGrip.position.set(0, -0.16, 0.08);
+gun.add(gunBody, gunBarrel, gunGrip);
+gun.position.set(0.26, -0.24, -0.5);
+camera.add(gun);
+
+const raycaster = new THREE.Raycaster();
+const center = new THREE.Vector2(0, 0);
+const effects = [];
+const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+
+function addFx(obj, life, v) { scene.add(obj); effects.push({ obj, life, v: v || null }); }
+
+function burst(pos, color, n) {
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(boxGeo, new THREE.MeshBasicMaterial({ color }));
+    const s = rand(0.06, 0.18);
+    m.scale.set(s, s, s);
+    m.position.copy(pos);
+    addFx(m, rand(0.4, 0.8), new THREE.Vector3(rand(-3, 3), rand(1, 5), rand(-3, 3)));
+  }
+}
+
+function tracer(a, b) {
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]),
+    new THREE.LineBasicMaterial({ color: 0xfff0c8, transparent: true, opacity: 0.9 }));
+  addFx(line, 0.06, null);
+}
+
+function say(text, ms = 2000) {
+  const b = document.getElementById('banner');
+  b.textContent = text;
+  b.style.opacity = 1;
+  clearTimeout(say.t);
+  say.t = setTimeout(() => b.style.opacity = 0, ms);
+}
+
+// ---------- Геймплей ----------
+function damage(n) {
+  if (state.dead) return;
+  state.hp = Math.max(0, state.hp - n);
+  state.hitT = 0.25;
+  if (state.hp === 0) die();
+}
+
+function die() {
+  state.dead = true;
+  document.exitPointerLock();
+  showOverlay('Вы погибли',
+    `<p>Счёт: ${state.score} · Уничтожено: ${state.kills} · Волна: ${state.wave}</p>`, 'Начать заново');
+}
+
+function reload() {
+  if (!state.running || state.dead) return;
+  if (state.ammo === MAG || state.reload > 0) return;
+  state.reload = 1.1;
+}
+
+function shoot() {
+  if (state.cool > 0 || state.reload > 0) return;
+  if (state.ammo <= 0) { reload(); return; }
+  state.ammo--;
+  state.cool = 0.2;
+  gunKick = 1;
+  const from = gun.getWorldPosition(new THREE.Vector3());
+  raycaster.setFromCamera(center, camera);
+  const targets = enemies.flatMap(e => e.parts).concat(solids);
+  const hit = raycaster.intersectObjects(targets, false)[0];
+  const to = hit ? hit.point : raycaster.ray.at(80, new THREE.Vector3());
+  tracer(from, to);
+  if (hit) {
+    const en = hit.object.userData.enemy;
+    if (en) {
+      burst(hit.point, 0xcc4444, 5);
+      en.hp--;
+      if (en.hp <= 0) killEnemy(en);
+    } else {
+      burst(hit.point, 0xffd27a, 3);
+    }
+  }
+}
+
+function resetGame() {
+  for (const e of enemies) scene.remove(e.group);
+  enemies.length = 0;
+  for (const p of pickups) scene.remove(p.group);
+  pickups.length = 0;
+  for (const f of effects) scene.remove(f.obj);
+  effects.length = 0;
+  player.x = 0; player.z = 0; player.yaw = 0; player.pitch = 0;
+  Object.assign(state, { hp: 100, ammo: MAG, score: 0, kills: 0, wave: 0, nextWave: 2,
+    reload: 0, cool: 0, hitT: 0, respawnT: 0, dead: false });
+  for (let i = 0; i < 5; i++) spawnPickup();
+}
+
+function update(dt) {
+  state.cool = Math.max(0, state.cool - dt);
+  state.hitT = Math.max(0, state.hitT - dt);
+  if (state.reload > 0) {
+    state.reload -= dt;
+    if (state.reload <= 0) { state.reload = 0; state.ammo = MAG; }
+  }
+
+  // Движение
+  let f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  let s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  const len = Math.hypot(f, s);
+  const moving = len > 0;
+  if (moving) {
+    f /= len; s /= len;
+    const sp = (keys.ShiftLeft || keys.ShiftRight ? 6.5 : 4) * dt;
+    player.x += (-Math.sin(player.yaw) * f + Math.cos(player.yaw) * s) * sp;
+    player.z += (-Math.cos(player.yaw) * f - Math.sin(player.yaw) * s) * sp;
+  }
+  resolve(player, PLAYER_R);
+  walkT += dt * (moving ? 9 : 0);
+
+  // Камера и оружие
+  camera.position.set(player.x, EYE + Math.sin(walkT) * 0.035, player.z);
+  camera.rotation.set(player.pitch, player.yaw, 0);
+  gunKick = Math.max(0, gunKick - dt * 7);
+  gun.position.z = -0.5 + gunKick * 0.07;
+  gun.rotation.x = gunKick * 0.15;
+  gun.position.y = -0.24 + Math.sin(walkT * 0.5) * 0.008;
+
+  // Враги
+  for (const e of enemies) {
+    const dx = player.x - e.x, dz = player.z - e.z, d = Math.hypot(dx, dz);
+    if (d < 26 && d > 1.2) {
+      e.x += dx / d * e.speed * dt;
+      e.z += dz / d * e.speed * dt;
+    } else if (d >= 26) {
+      e.wt -= dt;
+      if (e.wt <= 0) { e.wa = rand(0, Math.PI * 2); e.wt = rand(1.5, 3); }
+      e.x += Math.cos(e.wa) * 0.8 * dt;
+      e.z += Math.sin(e.wa) * 0.8 * dt;
+    }
+    resolve(e, 0.45);
+    e.group.position.set(e.x, 0, e.z);
+    e.group.rotation.y = Math.atan2(dx, dz);
+    e.attackCd = Math.max(0, e.attackCd - dt);
+    if (d < 1.5 && e.attackCd === 0) { damage(10); e.attackCd = 1.0; }
+  }
+
+  // Волны
+  if (enemies.length === 0) {
+    state.nextWave -= dt;
+    if (state.nextWave <= 0) startWave();
+  }
+
+  // Аптечки
+  for (let i = pickups.length - 1; i >= 0; i--) {
+    const p = pickups[i];
+    p.group.rotation.y += dt * 1.5;
+    p.group.position.y = 0.9 + Math.sin(performance.now() * 0.003 + p.x) * 0.1;
+    if (state.hp < 100 && Math.hypot(player.x - p.x, player.z - p.z) < 1.2) {
+      state.hp = Math.min(100, state.hp + 35);
+      scene.remove(p.group);
+      pickups.splice(i, 1);
+      if (state.respawnT <= 0) state.respawnT = 8;
+    }
+  }
+  if (pickups.length < 5) {
+    state.respawnT -= dt;
+    if (state.respawnT <= 0) { spawnPickup(); state.respawnT = 8; }
+  }
+
+  // Частицы и трассеры
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const fx = effects[i];
+    fx.life -= dt;
+    if (fx.v) {
+      fx.v.y -= 12 * dt;
+      fx.obj.position.addScaledVector(fx.v, dt);
+      if (fx.obj.position.y < 0.05) { fx.obj.position.y = 0.05; fx.v.set(0, 0, 0); }
+    }
+    if (fx.life <= 0) { scene.remove(fx.obj); effects.splice(i, 1); }
+  }
+
+  // Обновляем мировые матрицы до стрельбы, затем стреляем
+  scene.updateMatrixWorld();
+  if (mouseDown) shoot();
+
+  // HUD
+  document.getElementById('hpfill').style.width = state.hp + '%';
+  document.getElementById('score').textContent = `Счёт: ${state.score}`;
+  document.getElementById('wave').textContent = `Волна: ${state.wave}`;
+  document.getElementById('ammo').textContent =
+    state.reload > 0 ? 'Перезарядка…' : `Патроны: ${state.ammo} / ${MAG}`;
+  document.getElementById('hit').style.opacity = state.hitT > 0 ? 0.9 : 0;
+}
+
+// ---------- Оверлеи и управление ----------
+function showOverlay(title, html, btn) {
+  const o = document.getElementById('overlay');
+  o.innerHTML = `<h1>${title}</h1>${html}<button class="btn">${btn}</button>`;
+  o.style.display = 'flex';
+}
+
+const overlay = document.getElementById('overlay');
+overlay.addEventListener('click', () => {
+  if (state.dead) resetGame();
+  renderer.domElement.requestPointerLock();
+});
+
+document.addEventListener('pointerlockchange', () => {
+  const locked = document.pointerLockElement === renderer.domElement;
+  state.running = locked;
+  if (locked) overlay.style.display = 'none';
+  else if (!state.dead) showOverlay('Пауза', HELP, 'Продолжить');
+});
+
+document.addEventListener('mousemove', e => {
+  if (!state.running) return;
+  player.yaw -= e.movementX * 0.002;
+  player.pitch = clamp(player.pitch - e.movementY * 0.002, -1.45, 1.45);
+});
+document.addEventListener('mousedown', e => { if (e.button === 0 && state.running) mouseDown = true; });
+document.addEventListener('mouseup', e => { if (e.button === 0) mouseDown = false; });
+document.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') reload();
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- Запуск ----------
+buildMap();
+resetGame();
+showOverlay('Руины', `<p>Заброшенный город после заката. Враги стягиваются на звук выстрелов.</p>${HELP}`, 'Начать');
+
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (state.running && !state.dead) update(dt);
+  renderer.render(scene, camera);
+}
+loop();
+</script>
+</body>
+</html>
